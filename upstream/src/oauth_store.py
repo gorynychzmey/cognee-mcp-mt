@@ -9,8 +9,9 @@ Security properties:
 
 - Token and code *values* are never persisted: rows are keyed by the sha256
   hex digest of the value, so a leaked database does not leak usable tokens.
-- Expired rows are lazily purged on every lookup (``DELETE WHERE expires_at <
-  now``), so the tables do not grow without bound.
+- Expired rows are never returned, and purged when the next row is saved, so the
+  tables do not grow without bound. A lookup only reads: it needs no write lock.
+- Database errors do not name the values of their statement.
 
 Configuration (used by the default constructor):
 
@@ -22,15 +23,31 @@ Configuration (used by the default constructor):
 
 import asyncio
 import hashlib
+import logging
 import os
 import time
 from dataclasses import dataclass
 from typing import Optional
 
-from sqlalchemy import Boolean, Column, Float, MetaData, String, Table, Text, delete, select
-from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine
+from sqlalchemy import (
+    Boolean,
+    Column,
+    Float,
+    MetaData,
+    String,
+    Table,
+    Text,
+    delete,
+    event,
+    or_,
+    select,
+)
+from sqlalchemy.exc import OperationalError
+from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine, create_async_engine
 
 from mcp.shared.auth import OAuthClientInformationFull
+
+logger = logging.getLogger(__name__)
 
 metadata = MetaData()
 
@@ -123,6 +140,12 @@ def _split_scopes(raw: str) -> list[str]:
     return raw.split() if raw else []
 
 
+def _sqlite_connected(connection, _) -> None:
+    cursor = connection.cursor()
+    cursor.execute("PRAGMA busy_timeout=10000")
+    cursor.close()
+
+
 class OAuthStore:
     """Async CRUD over the OAuth AS tables, with lazy schema creation."""
 
@@ -137,12 +160,25 @@ class OAuthStore:
         if self._engine is None or not self._schema_ready:
             async with self._init_lock:
                 if self._engine is None:
-                    self._engine = create_async_engine(self._dsn)
+                    self._engine = create_async_engine(self._dsn, hide_parameters=True)
+                    if self._engine.dialect.name == "sqlite":
+                        event.listen(self._engine.sync_engine, "connect", _sqlite_connected)
                 if not self._schema_ready:
+                    if self._engine.dialect.name == "sqlite":
+                        await self._use_wal(self._engine)
                     async with self._engine.begin() as conn:
                         await conn.run_sync(metadata.create_all)
                     self._schema_ready = True
         return self._engine
+
+    async def _use_wal(self, engine: AsyncEngine) -> None:
+        """Let readers and a writer work side by side. The file keeps the mode."""
+        try:
+            async with engine.connect() as conn:
+                await conn.exec_driver_sql("PRAGMA journal_mode=WAL")
+        except OperationalError as exc:
+            # In use by another program: the old mode works too, it only waits more.
+            logger.warning(f"OAuth: SQLite keeps its journal mode until the next start: {exc.orig}")
 
     async def close(self) -> None:
         if self._engine is not None:
@@ -209,16 +245,17 @@ class OAuthStore:
                     resource=resource,
                 )
             )
+            await self._purge(conn, oauth_auth_codes)
 
     async def get_auth_code(self, code: str) -> Optional[StoredAuthCode]:
         engine = await self._get_engine()
-        async with engine.begin() as conn:
-            await conn.execute(
-                delete(oauth_auth_codes).where(oauth_auth_codes.c.expires_at < time.time())
-            )
+        async with engine.connect() as conn:
             row = (
                 await conn.execute(
-                    select(oauth_auth_codes).where(oauth_auth_codes.c.code_hash == _hash(code))
+                    select(oauth_auth_codes).where(
+                        oauth_auth_codes.c.code_hash == _hash(code),
+                        oauth_auth_codes.c.expires_at >= time.time(),
+                    )
                 )
             ).first()
         if row is None:
@@ -307,17 +344,22 @@ class OAuthStore:
                     resource=resource,
                 )
             )
+            await self._purge(conn, table)
+
+    async def _purge(self, conn: AsyncConnection, table: Table) -> None:
+        """Runs in the transaction that saves a row, which has the write lock already."""
+        await conn.execute(delete(table).where(table.c.expires_at < time.time()))
 
     async def _get_token(self, table: Table, token: str) -> Optional[StoredToken]:
         engine = await self._get_engine()
-        async with engine.begin() as conn:
-            await conn.execute(
-                delete(table).where(
-                    table.c.expires_at.is_not(None), table.c.expires_at < time.time()
-                )
-            )
+        async with engine.connect() as conn:
             row = (
-                await conn.execute(select(table).where(table.c.token_hash == _hash(token)))
+                await conn.execute(
+                    select(table).where(
+                        table.c.token_hash == _hash(token),
+                        or_(table.c.expires_at.is_(None), table.c.expires_at >= time.time()),
+                    )
+                )
             ).first()
         if row is None:
             return None

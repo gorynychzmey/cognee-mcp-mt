@@ -128,7 +128,7 @@ class CogneeIdentityBridge:
         if not self._store_ready:
             async with self._store_init_lock:
                 if not self._store_ready:
-                    self._engine = create_async_engine(self.store_dsn)
+                    self._engine = create_async_engine(self.store_dsn, hide_parameters=True)
                     async with self._engine.begin() as conn:
                         await conn.run_sync(_Base.metadata.create_all)
                     self._sessionmaker = async_sessionmaker(self._engine, expire_on_commit=False)
